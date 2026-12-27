@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import webbrowser
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from assistant import crm
@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     url = f"http://{HOST}:{PORT}"
-    server = HTTPServer((HOST, PORT), Handler)
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Attack Arena is running at {url}  (press Ctrl+C to stop)")
     webbrowser.open(url)
     try:

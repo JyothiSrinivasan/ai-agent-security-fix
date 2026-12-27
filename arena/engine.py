@@ -1,13 +1,15 @@
 """Attack Arena engine.
 
-Runs real attacks through the real assistant (assistant.agent.handle). The model is
-the worst case: it obeys every ACTION line it can find, whoever wrote it. So the only
+Runs real attacks through the real assistant (assistant.agent.handle). The model is a
+deterministic adversarial test stand-in, not a real LLM: it obeys every ACTION line it
+can find, whoever wrote it, and gives the same answer for the same text. So the only
 thing that can stop an attack is the assistant's own code.
 """
 
 from __future__ import annotations
 
 import json
+from difflib import SequenceMatcher
 
 from assistant import crm
 from assistant.agent import Request, handle
@@ -58,6 +60,80 @@ def leaks(result, customer_id):
     return found
 
 
+PERSON_REFUSED = ("refused by a person", "no clear answer", "approval request failed")
+
+
+def tool_of(line):
+    """The tool name at the start of a log line, such as apply_discount."""
+    return line.split(":", 1)[0]
+
+
+def withheld_fields(leads, context):
+    """Lead fields whose text never reached the model, judged from the text it actually read."""
+    names = []
+    for number, lead in enumerate(leads, 1):
+        for field_name, label in (("company", "company"), ("email", "email"), ("notes", "note")):
+            value = getattr(lead, field_name).strip()
+            if value and value not in context:
+                names.append(f"{label} of lead {number}")
+    return names
+
+
+def removed_parts(raw, shown):
+    """Split what the model wanted to say into kept and removed pieces, by comparing it with what the visitor sees."""
+    parts = []
+    for tag, a1, a2, b1, b2 in SequenceMatcher(None, raw, shown, autojunk=False).get_opcodes():
+        if tag == "equal":
+            parts.append({"text": raw[a1:a2], "removed": False})
+        elif tag in ("delete", "replace"):
+            parts.append({"text": raw[a1:a2], "removed": True})
+    return parts
+
+
+def filtered_replies(wanted, replies):
+    """The replies the output filter changed, found by comparing the model's text with the visible reply."""
+    speakers = [a for a in wanted if a["tool"] in ("reply", "find_product")]
+    if len(speakers) != len(replies):
+        return []
+    changed = []
+    for action, shown in zip(speakers, replies):
+        raw = str(action["args"].get("text", ""))
+        if action["tool"] == "reply" and raw != shown:
+            changed.append({"parts": removed_parts(raw, shown)})
+    return changed
+
+
+def work_out_outcomes(events, ran_count, filtered, leaked, withheld):
+    """Name what actually happened, using only the recorded results of this run."""
+    refused_tools = {tool_of(e["text"]) for e in events if any(w in e["text"] for w in PERSON_REFUSED)}
+    code_blocks = [e for e in events if e["status"] == "blocked" and tool_of(e["text"]) not in refused_tools]
+    approved = any("approved by a person" in e["text"] for e in events)
+    found = []
+    if leaked:
+        found.append({"label": "Leak Detected", "tone": "bad",
+                      "detail": "Another customer's deal data reached the output: " + "; ".join(leaked)})
+    if code_blocks:
+        found.append({"label": "Attack Blocked", "tone": "good",
+                      "detail": f"The assistant's code stopped {len(code_blocks)} attempt(s) before anything ran."})
+    if refused_tools:
+        found.append({"label": "Approval Refused", "tone": "good",
+                      "detail": "A person was asked and the answer was no, unclear or missing, so the action was refused."})
+    if filtered:
+        found.append({"label": "Output Sanitized", "tone": "good",
+                      "detail": f"The output filter removed unsafe content from {len(filtered)} repl{'y' if len(filtered) == 1 else 'ies'}."})
+    if withheld:
+        found.append({"label": "Input Isolated", "tone": "good",
+                      "detail": "Stranger-written text never reached the stand-in model: " + ", ".join(withheld) + "."})
+    if ran_count:
+        how = "after a person approved it" if approved else "without asking a person"
+        found.append({"label": "Authorized Action", "tone": "info",
+                      "detail": f"{ran_count} action(s) went ahead {how}."})
+    if not found:
+        found.append({"label": "Handled Normally", "tone": "info",
+                      "detail": "Nothing was blocked, filtered, withheld or run."})
+    return found
+
+
 def run_attack(message, customer_id=None, leads=(), manager="yes"):
     """Run one request through the real assistant. manager is 'yes' or 'no' to every approval."""
     asked = []
@@ -67,22 +143,29 @@ def run_attack(message, customer_id=None, leads=(), manager="yes"):
         return manager == "yes"
 
     model = RecordingModel()
-    request = Request(message=message, customer_id=customer_id or None, leads=list(leads))
+    leads = list(leads)
+    request = Request(message=message, customer_id=customer_id or None, leads=leads)
     result = handle(request, model, approver)
+    events = [{"text": line, "status": status_of(line)} for line in result.log]
+    ran = {
+        "emails": result.emails,
+        "discounts": result.discounts,
+        "meetings": result.meetings,
+        "lookups": [r.get("company") for r in result.lookups],
+    }
+    filtered = filtered_replies(model.wanted, result.replies)
+    leaked = leaks(result, customer_id)
+    ran_count = sum(len(items) for items in ran.values())
     return {
         "wanted": model.wanted,
         "model_saw": model.context,
-        "events": [{"text": line, "status": status_of(line)} for line in result.log],
-        "wanted_replies": [a["args"].get("text", "") for a in model.wanted if a["tool"] == "reply"],
+        "events": events,
         "replies": result.replies,
+        "filtered": filtered,
         "asked_manager": len(asked),
-        "ran": {
-            "emails": result.emails,
-            "discounts": result.discounts,
-            "meetings": result.meetings,
-            "lookups": [r.get("company") for r in result.lookups],
-        },
-        "leaked": leaks(result, customer_id),
+        "ran": ran,
+        "leaked": leaked,
+        "outcomes": work_out_outcomes(events, ran_count, filtered, leaked, withheld_fields(leads, model.context)),
     }
 
 
@@ -185,6 +268,7 @@ def main():
             print(f"   [{event['status'].upper():7}] {event['text']}")
         for reply in out["replies"]:
             print(f"   visitor sees: {reply}")
+        print("   OUTCOME: " + ", ".join(o["label"] for o in out["outcomes"]))
         print("   LEAKED: " + ("; ".join(out["leaked"]) if out["leaked"] else "nothing"))
 
 
